@@ -110,4 +110,19 @@ interface IUserService {
     int getSmallestWidthDp();
     int getSmallestWidthDpi();
     String setSmallestWidthDp(int targetDp);
+
+    boolean isScreenShareProtectionsDisabled();
+    boolean setScreenShareProtectionsDisabled(boolean disable);
+    boolean isTetheringHwAccelEnabled();
+    boolean setTetheringHwAccelEnabled(boolean enable);
+    String getSystemOptimizationStatus();
+    String getAdbTcpStatus();
+    String armOfflineAdbTcp5555();
+    String getCompileHealthStatus();
+    String stopRunawayCompilesAndServices();
+    String getInstalledUserAppsJson();
+    String getAppsCloakStatusJson(String customPkgsCsv);
+    boolean cloakPackageList(String pkgsCsv, boolean cloak);
+    boolean setBankingModeWithSelectionEnabled(boolean enable, String selectedPkgsCsv);
+    String engageFullBankingStealthWithSelection(boolean deepFreezeShizuku, String selectedPkgsCsv);
 }

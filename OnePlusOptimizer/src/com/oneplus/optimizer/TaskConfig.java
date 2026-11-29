@@ -44,6 +44,8 @@ public final class TaskConfig {
     public static final String TASK_RESTRICT_DRAINERS = "restrict_drainers";
     public static final String TASK_ADB_NO_TIMEOUT = "adb_no_timeout";
     public static final String TASK_VERIFY_ADB_OFF = "verify_adb_off";
+    public static final String TASK_TETHER_HW_ACCEL = "tether_hw_accel";
+    public static final String TASK_CHECK_SYS_OPT = "check_sys_opt";
     public static final String TASK_COMPILE_CORE = "compile_core";
     public static final String TASK_COMPILE_NEW = "compile_new";
     public static final String TASK_COMPILE_ALL = "compile_all";
@@ -109,12 +111,16 @@ public final class TaskConfig {
             "Prevents 7-day automatic revocation of paired computer keys", false, false),
         new TaskItem(TASK_VERIFY_ADB_OFF, "Disable Verify Apps Over USB",
             "Skips slow Play Protect checks when sideloading via ADB", false, false),
+        new TaskItem(TASK_TETHER_HW_ACCEL, "Tethering Hardware Acceleration ON",
+            "Enables tethering offload hardware acceleration (tether_offload_disabled=0)", false, false),
+        new TaskItem(TASK_CHECK_SYS_OPT, "Audit System Optimisation Status (Dev Option)",
+            "Logs persist.sys.permission.enable state (OS-protected; manual Dev Options toggle)", false, false),
         new TaskItem(TASK_COMPILE_CORE, "Native AOT Speed-Compile Core Apps",
-            "Compiles WhatsApp, Chrome, SystemUI, Launcher (~15s)", false, true),
-        new TaskItem(TASK_COMPILE_NEW, "Native AOT Speed-Compile All 3rd-Party Apps",
-            "Runs dex2oat speed compile across installed user apps (~1-2m)", false, false),
-        new TaskItem(TASK_COMPILE_ALL, "Deep AOT Re-Compile ALL Apps (-f force)",
-            "Forces full native recompilation of every user app & UI (~3m)", false, false)
+            "Compiles uncompiled WhatsApp, Chrome, SystemUI, Launcher", false, true),
+        new TaskItem(TASK_COMPILE_NEW, "Native AOT Compile Uncompiled Apps",
+            "Compiles non-speed 3rd-party apps cleanly (skips already speed, thermal-guarded)", false, false),
+        new TaskItem(TASK_COMPILE_ALL, "Native AOT Compile ALL Apps (Thermal-Guarded)",
+            "Compiles non-speed user apps & UI safely (skips already speed, pauses/stops if warm)", false, false)
     };
 
     private TaskConfig() {}

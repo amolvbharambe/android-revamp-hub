@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="cloak_selected"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/sc_cloak_short"
+        android:shortcutLongLabel="@string/sc_cloak_long">
+        <intent
+            android:action="com.oneplus.optimizer.ACTION_SHORTCUT_CLOAK"
+            android:targetPackage="com.oneplus.optimizer"
+            android:targetClass="com.oneplus.optimizer.QuickCloakActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="uncloak_selected"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/sc_uncloak_short"
+        android:shortcutLongLabel="@string/sc_uncloak_long">
+        <intent
+            android:action="com.oneplus.optimizer.ACTION_SHORTCUT_UNCLOAK"
+            android:targetPackage="com.oneplus.optimizer"
+            android:targetClass="com.oneplus.optimizer.QuickCloakActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="stealth_off"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher"
+        android:shortcutShortLabel="@string/sc_stealth_off_short"
+        android:shortcutLongLabel="@string/sc_stealth_off_long">
+        <intent
+            android:action="com.oneplus.optimizer.ACTION_SHORTCUT_STEALTH_OFF"
+            android:targetPackage="com.oneplus.optimizer"
+            android:targetClass="com.oneplus.optimizer.QuickCloakActivity" />
+    </shortcut>
+</shortcuts>

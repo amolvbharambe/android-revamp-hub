@@ -25,6 +25,9 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import rikka.shizuku.Shizuku;
@@ -32,6 +35,9 @@ import rikka.shizuku.Shizuku;
 public class MainActivity extends Activity {
 
     private static final int SHIZUKU_REQUEST_CODE = 1001;
+    private static final ExecutorService sTaskExecutor = Executors.newSingleThreadExecutor();
+    private static final AtomicBoolean sTaskRunning = new AtomicBoolean(false);
+    private static volatile String sActiveTaskName = null;
 
     // 1. Hardware Specs Pill & Card Views
     private TextView mTvDeviceHeaderBadge;
@@ -61,6 +67,9 @@ public class MainActivity extends Activity {
     private Button mBtnStartShizukuDirect;
     private Button mBtnEnableDevMode;
     private Button mBtnRestoreShizuku;
+    private TextView mTvAdbTcpStatus;
+    private Button mBtnArmAdbTcp;
+    private Button mBtnTcpBootstrapGuide;
 
     // 4. Developer Mode Tuning Views (New Section)
     private Switch mSwitchAdbTimeout;
@@ -68,6 +77,10 @@ public class MainActivity extends Activity {
     private Button mBtnDirectWirelessAdb;
     private Switch mSwitchWfdCertification;
     private Switch mSwitchStayAwake;
+    private Switch mSwitchScreenShareProtections;
+    private Switch mSwitchTetheringHwAccel;
+    private TextView mTvSysOptStatus;
+    private Button mBtnOpenSysOptDev;
 
     // 5. Banking & UPI Stealth Views
     private Button mBtnEngageFullStealth;
@@ -86,9 +99,13 @@ public class MainActivity extends Activity {
     private Button mBtnManageCerts;
     private TextView mTvRiskStatus;
     private TextView mTvRiskBadge;
+    private Button mBtnSelectAllRisk;
+    private Button mBtnAddCustomRisk;
+    private Button mBtnPinCloakShortcuts;
     private Button mBtnCloakAllRisk;
     private Button mBtnUncloakAllRisk;
     private LinearLayout mContainerRiskApps;
+    private final java.util.Set<String> mLatestRiskPackages = new java.util.LinkedHashSet<>();
 
     // 5. System Shields & Connectivity Views
     private Switch mSwitchPrivateDns;
@@ -149,6 +166,9 @@ public class MainActivity extends Activity {
     private Button mBtnCompileCore;
     private Button mBtnCompileAllApps;
     private Button mBtnTrimStorage;
+    private TextView mTvCompileHealth;
+    private Button mBtnStopRunawayCompiles;
+    private Button mBtnRefreshCompileHealth;
 
     // 12. Manual Storage Cleanup Views (Strictly Last)
     private Button mBtnScanStorage;
@@ -317,6 +337,9 @@ public class MainActivity extends Activity {
         mBtnStartShizukuDirect = findViewById(R.id.btn_start_shizuku_direct);
         mBtnEnableDevMode = findViewById(R.id.btn_enable_dev_mode);
         mBtnRestoreShizuku = findViewById(R.id.btn_restore_shizuku);
+        mTvAdbTcpStatus = findViewById(R.id.tv_adb_tcp_status);
+        mBtnArmAdbTcp = findViewById(R.id.btn_arm_adb_tcp);
+        mBtnTcpBootstrapGuide = findViewById(R.id.btn_tcp_bootstrap_guide);
 
         // 4. Developer Mode Tuning (New Section)
         mSwitchAdbTimeout = findViewById(R.id.switch_adb_timeout);
@@ -324,6 +347,10 @@ public class MainActivity extends Activity {
         mBtnDirectWirelessAdb = findViewById(R.id.btn_direct_wireless_adb);
         mSwitchWfdCertification = findViewById(R.id.switch_wfd_certification);
         mSwitchStayAwake = findViewById(R.id.switch_stay_awake);
+        mSwitchScreenShareProtections = findViewById(R.id.switch_disable_screen_share_protections);
+        mSwitchTetheringHwAccel = findViewById(R.id.switch_tethering_hw_accel);
+        mTvSysOptStatus = findViewById(R.id.tv_sys_opt_status);
+        mBtnOpenSysOptDev = findViewById(R.id.btn_open_sys_opt_dev);
 
         // 5. Banking & UPI Stealth
         mBtnEngageFullStealth = findViewById(R.id.btn_engage_full_stealth);
@@ -342,6 +369,9 @@ public class MainActivity extends Activity {
         mBtnManageCerts = findViewById(R.id.btn_manage_certs);
         mTvRiskStatus = findViewById(R.id.tv_risk_apps_status);
         mTvRiskBadge = findViewById(R.id.tv_risk_badge);
+        mBtnSelectAllRisk = findViewById(R.id.btn_select_all_risk);
+        mBtnAddCustomRisk = findViewById(R.id.btn_add_custom_risk);
+        mBtnPinCloakShortcuts = findViewById(R.id.btn_pin_cloak_shortcuts);
         mBtnCloakAllRisk = findViewById(R.id.btn_cloak_all_risk);
         mBtnUncloakAllRisk = findViewById(R.id.btn_uncloak_all_risk);
         mContainerRiskApps = findViewById(R.id.container_risk_apps);
@@ -412,6 +442,9 @@ public class MainActivity extends Activity {
         mBtnCompileCore = findViewById(R.id.btn_compile_core);
         mBtnCompileAllApps = findViewById(R.id.btn_compile_all_apps);
         mBtnTrimStorage = findViewById(R.id.btn_trim_storage);
+        mTvCompileHealth = findViewById(R.id.tv_compile_health);
+        mBtnStopRunawayCompiles = findViewById(R.id.btn_stop_runaway_compiles);
+        mBtnRefreshCompileHealth = findViewById(R.id.btn_refresh_compile_health);
 
         // 12. Manual Storage Cleanup (Strictly Last)
         mBtnScanStorage = findViewById(R.id.btn_scan_storage);
@@ -587,6 +620,24 @@ public class MainActivity extends Activity {
 
         mBtnRestoreShizuku.setOnClickListener(v -> performRestoreAll(false));
 
+        if (mBtnArmAdbTcp != null) {
+            mBtnArmAdbTcp.setOnClickListener(v -> {
+                if (ShizukuManager.isShizukuAvailable() && ShizukuManager.hasShizukuPermission()) {
+                    runAsync("Arm Offline ADB TCP 5555", service -> {
+                        String res = service.armOfflineAdbTcp5555();
+                        String status = service.getAdbTcpStatus();
+                        logConsole("📡 Offline ADB TCP 5555 & Shizuku:\n" + res);
+                        mHandler.post(() -> updateAdbTcpStatusUi(status));
+                    });
+                } else {
+                    showTcpBootstrapGuideDialog();
+                }
+            });
+        }
+        if (mBtnTcpBootstrapGuide != null) {
+            mBtnTcpBootstrapGuide.setOnClickListener(v -> showTcpBootstrapGuideDialog());
+        }
+
         // 4. Developer Mode Tuning Listeners
         mSwitchAdbTimeout.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (mUpdatingSwitches) return;
@@ -658,27 +709,121 @@ public class MainActivity extends Activity {
             });
         });
 
+        if (mSwitchScreenShareProtections != null) {
+            mSwitchScreenShareProtections.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                if (mUpdatingSwitches) return;
+                try {
+                    android.provider.Settings.Global.putInt(getContentResolver(),
+                        "disable_screen_share_protections_for_apps_and_notifications", isChecked ? 1 : 0);
+                } catch (Exception ignored) {}
+                runAsync("Disable Screen Share Protections", service -> {
+                    boolean disabled = service.setScreenShareProtectionsDisabled(isChecked);
+                    logConsole(disabled
+                        ? "⚠ Disable Screen Share Protections ON (Notifications/apps visible during screen share — turn OFF before public sharing)"
+                        : "✔ Screen Share Protections RESTORED (Standard privacy active)");
+                });
+            });
+        }
+
+        if (mSwitchTetheringHwAccel != null) {
+            mSwitchTetheringHwAccel.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                if (mUpdatingSwitches) return;
+                try {
+                    android.provider.Settings.Global.putInt(getContentResolver(),
+                        "tether_offload_disabled", isChecked ? 0 : 1);
+                } catch (Exception ignored) {}
+                runAsync("Tethering Hardware Acceleration", service -> {
+                    boolean enabled = service.setTetheringHwAccelEnabled(isChecked);
+                    logConsole(enabled
+                        ? "✔ Tethering Hardware Acceleration ENABLED (tether_offload_disabled=0)"
+                        : "• Tethering Hardware Acceleration DISABLED (tether_offload_disabled=1)");
+                });
+            });
+        }
+
+        if (mBtnOpenSysOptDev != null) {
+            mBtnOpenSysOptDev.setOnClickListener(v -> {
+                Toast.makeText(this, "Look for 'Disable system optimisation' / permission monitoring inside Developer options", Toast.LENGTH_LONG).show();
+                try {
+                    Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS);
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                } catch (Exception e) {
+                    logConsole("⚠ Unable to open Developer Settings: " + e.getMessage());
+                }
+            });
+        }
+
         // 5. Banking & UPI Stealth Mode Listeners
         mBtnEngageFullStealth.setOnClickListener(v -> showEngageStealthDialog());
         mBtnExitFullStealth.setOnClickListener(v -> performRestoreAll(true));
         mBtnAuditStealth.setOnClickListener(v -> runStealthAudit());
         mBtnSpoofShizuku.setOnClickListener(v -> showShizukuSpoofGuideDialog());
 
-        mBtnCloakAllRisk.setOnClickListener(v -> runAsync("Cloak All Risk Apps", service -> {
-            logConsole("🔒 Cloaking all detected sideloaded / modding apps...");
-            service.cloakAllRiskApps(true);
-            logConsole("✔ All detected risk apps cloaked & frozen.");
-            String json = service.getRiskAppsDetailedJson();
-            mHandler.post(() -> populateRiskAppsList(json, service));
-        }));
+        if (mBtnSelectAllRisk != null) {
+            mBtnSelectAllRisk.setOnClickListener(v -> {
+                if (mLatestRiskPackages.isEmpty()) {
+                    Toast.makeText(this, "No apps listed yet.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                boolean allSelected = true;
+                for (String p : mLatestRiskPackages) {
+                    if (!CloakConfig.isSelected(this, p)) {
+                        allSelected = false;
+                        break;
+                    }
+                }
+                if (allSelected) {
+                    CloakConfig.selectNone(this);
+                } else {
+                    CloakConfig.selectAll(this, mLatestRiskPackages);
+                }
+                if (ShizukuManager.isShizukuAvailable() && ShizukuManager.hasShizukuPermission()) {
+                    runAsync("Refresh Cloak Selection", service -> {
+                        String json = service.getAppsCloakStatusJson(CloakConfig.getCustomPackagesCsv(this));
+                        mHandler.post(() -> populateRiskAppsList(json, service));
+                    });
+                }
+            });
+        }
 
-        mBtnUncloakAllRisk.setOnClickListener(v -> runAsync("Uncloak All Risk Apps", service -> {
-            logConsole("🔓 Uncloaking all detected sideloaded / modding apps...");
-            service.cloakAllRiskApps(false);
-            logConsole("✔ All detected risk apps uncloaked & restored.");
-            String json = service.getRiskAppsDetailedJson();
-            mHandler.post(() -> populateRiskAppsList(json, service));
-        }));
+        if (mBtnAddCustomRisk != null) {
+            mBtnAddCustomRisk.setOnClickListener(v -> showAddCustomCloakAppDialog());
+        }
+
+        if (mBtnPinCloakShortcuts != null) {
+            mBtnPinCloakShortcuts.setOnClickListener(v -> showPinHomeShortcutsDialog());
+        }
+
+        mBtnCloakAllRisk.setOnClickListener(v -> {
+            final String selectedCsv = CloakConfig.resolveSelectedCsv(this, mLatestRiskPackages);
+            if (selectedCsv.isEmpty()) {
+                Toast.makeText(this, "Check at least 1 app first (or tap All/None).", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            runAsync("Cloak Selected Apps", service -> {
+                logConsole("🔒 Cloaking selected sideloaded / modding apps...");
+                service.cloakPackageList(selectedCsv, true);
+                logConsole("✔ Selected apps cloaked & frozen (" + CloakConfig.parseCsv(selectedCsv).size() + ").");
+                String json = service.getAppsCloakStatusJson(CloakConfig.getCustomPackagesCsv(this));
+                mHandler.post(() -> populateRiskAppsList(json, service));
+            });
+        });
+
+        mBtnUncloakAllRisk.setOnClickListener(v -> {
+            final String selectedCsv = CloakConfig.resolveSelectedCsv(this, mLatestRiskPackages);
+            if (selectedCsv.isEmpty()) {
+                Toast.makeText(this, "Check at least 1 app first (or tap All/None).", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            runAsync("Uncloak Selected Apps", service -> {
+                logConsole("🔓 Uncloaking selected sideloaded / modding apps...");
+                service.cloakPackageList(selectedCsv, false);
+                logConsole("✔ Selected apps uncloaked & restored (" + CloakConfig.parseCsv(selectedCsv).size() + ").");
+                String json = service.getAppsCloakStatusJson(CloakConfig.getCustomPackagesCsv(this));
+                mHandler.post(() -> populateRiskAppsList(json, service));
+            });
+        });
         mSwitchBankingMode.setOnCheckedChangeListener((buttonView, isChecked) -> {
             if (mUpdatingSwitches) return;
             if (!ShizukuManager.isShizukuAvailable() || !ShizukuManager.hasShizukuPermission()) {
@@ -692,13 +837,14 @@ public class MainActivity extends Activity {
                 }
                 return;
             }
+            final String selectedCsv = CloakConfig.resolveSelectedCsv(this, mLatestRiskPackages);
             runAsync("Banking Mode Toggle", service -> {
-                boolean active = service.setBankingModeEnabled(isChecked);
+                boolean active = service.setBankingModeWithSelectionEnabled(isChecked, selectedCsv);
                 String riskReport = service.getDetectedRiskApps();
-                String detailedRiskJson = service.getRiskAppsDetailedJson();
+                String detailedRiskJson = service.getAppsCloakStatusJson(CloakConfig.getCustomPackagesCsv(this));
                 mHandler.post(() -> {
                     if (mTvBankingStatus != null) {
-                        mTvBankingStatus.setText(active ? "Active: Dev Mode & Sideloaded Apps Hidden (Safe for Banking)" : "Standby: Dev Mode & Apps Visible");
+                        mTvBankingStatus.setText(active ? "Active: Dev Mode & Selected Apps Hidden (Safe for Banking)" : "Standby: Dev Mode & Apps Visible");
                     }
                     if (mTvBankingBadge != null) {
                         mTvBankingBadge.setText(active ? "STEALTH" : "STANDBY");
@@ -708,7 +854,7 @@ public class MainActivity extends Activity {
                     populateRiskAppsList(detailedRiskJson, service);
                     checkAndRefreshStatus();
                 });
-                logConsole(active ? "✔ Banking Stealth ACTIVE: Dev Options concealed, Accessibility & DNS paused, modding/VPN apps cloaked!"
+                logConsole(active ? "✔ Banking Stealth ACTIVE: Dev Options concealed, Accessibility & DNS paused, selected modding/VPN apps cloaked!"
                                   : "• Banking Stealth STANDBY: Dev Options, ADB, Accessibility, Private DNS & tools restored.");
             });
         });
@@ -1079,11 +1225,16 @@ public class MainActivity extends Activity {
             logConsole(res);
         }));
 
-        mBtnCompileAllApps.setOnClickListener(v -> runAsync("Speed Compilation All", service -> {
-            logConsole("⚡ Starting native ARM64 speed compilation of ALL installed user apps + System UI & Launcher...");
-            String res = service.compileAllInstalledApps();
-            logConsole(res);
-        }));
+        mBtnCompileAllApps.setOnClickListener(v -> new AlertDialog.Builder(this)
+            .setTitle("Compile Uncompiled Apps?")
+            .setMessage("Compiles pending user apps, System UI, and Launcher to native ARM64 speed (already speed-compiled apps are skipped automatically). Thermal Guard pauses or stops automatically if battery temp reaches 40.5°C / 42°C.")
+            .setPositiveButton("Start Compile", (d, w) -> runAsync("Speed Compilation All", service -> {
+                logConsole("⚡ Starting thermal-guarded ARM64 speed compilation (skipping already-compiled apps)...");
+                String res = service.compileAllInstalledApps();
+                logConsole(res);
+            }))
+            .setNegativeButton("Cancel", null)
+            .show());
 
         mBtnTrimStorage.setOnClickListener(v -> runAsync("Flash Storage Trim", service -> {
             logConsole("🧹 Starting Flash storage trim & cache cleanup...");
@@ -1091,6 +1242,47 @@ public class MainActivity extends Activity {
             logConsole(res);
             refreshMetrics(service);
         }));
+
+        if (mBtnStopRunawayCompiles != null) {
+            mBtnStopRunawayCompiles.setOnClickListener(v -> {
+                if (!ShizukuManager.isShizukuAvailable() || !ShizukuManager.hasShizukuPermission()) {
+                    Toast.makeText(this, "Start Shizuku first to clean processes.", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                new Thread(() -> ShizukuManager.getService(this, new ShizukuManager.Callback() {
+                    @Override
+                    public void onReady(IUserService service) {
+                        new Thread(() -> {
+                            try {
+                                String res = service.stopRunawayCompilesAndServices();
+                                String health = service.getCompileHealthStatus();
+                                logConsole(res);
+                                mHandler.post(() -> {
+                                    if (mTvCompileHealth != null) mTvCompileHealth.setText(health);
+                                    Toast.makeText(MainActivity.this, "Compile & stale services stopped", Toast.LENGTH_SHORT).show();
+                                });
+                            } catch (Exception e) {
+                                logConsole("⚠ Stop compile failed: " + e.getMessage());
+                            }
+                        }).start();
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        logConsole("⚠ Shizuku Error: " + message);
+                    }
+                })).start();
+            });
+        }
+
+        if (mBtnRefreshCompileHealth != null) {
+            mBtnRefreshCompileHealth.setOnClickListener(v -> runAsync("Compile Health Check", service -> {
+                String health = service.getCompileHealthStatus();
+                mHandler.post(() -> {
+                    if (mTvCompileHealth != null) mTvCompileHealth.setText(health);
+                });
+            }));
+        }
 
         // 12. Manual Storage Cleanup Listeners (Strictly Last)
         mBtnScanStorage.setOnClickListener(v -> runAsync("Scan Downloaded Files", service -> {
@@ -1419,7 +1611,8 @@ public class MainActivity extends Activity {
                 SharedPreferences cloakPrefs = getSharedPreferences("revamp_stealth_prefs", Context.MODE_PRIVATE);
                 cloakPrefs.edit().putBoolean("pref_shizuku_cloaked", true).putBoolean("pref_pending_banking_restore", false).apply();
                 runAsync("Engage Full Stealth", service -> {
-                    String res = service.engageFullBankingStealth(false);
+                    String selectedCsv = CloakConfig.resolveSelectedCsv(this, mLatestRiskPackages);
+                    String res = service.engageFullBankingStealthWithSelection(false, selectedCsv);
                     ShizukuManager.clearCachedService();
                     logConsole(res);
                     mHandler.postDelayed(this::checkAndRefreshStatus, 950);
@@ -1580,6 +1773,9 @@ public class MainActivity extends Activity {
             boolean verifyAdb = android.provider.Settings.Global.getInt(cr, "verifier_verify_adb_installs", 1) != 0;
             boolean wfdCert = android.provider.Settings.Global.getInt(cr, "wifi_display_certification_on", 0) == 1;
             boolean stayAwake = android.provider.Settings.Global.getInt(cr, "stay_on_while_plugged_in", 0) != 0;
+            boolean screenShareDisabled = android.provider.Settings.Global.getInt(cr, "disable_screen_share_protections_for_apps_and_notifications", 0) == 1;
+            boolean tetherHwAccel = android.provider.Settings.Global.getInt(cr, "tether_offload_disabled", 0) != 1;
+            String permEnable = readSystemProp("persist.sys.permission.enable", "");
 
             mSwitchDevOptions.setChecked(devOn);
             mSwitchUsbDebugging.setChecked(usbAdb);
@@ -1589,6 +1785,15 @@ public class MainActivity extends Activity {
             if (mSwitchWfdCertification != null) mSwitchWfdCertification.setChecked(wfdCert);
             if (mSwitchStayAwake != null) mSwitchStayAwake.setChecked(stayAwake);
             updateStayAwakeBadge(stayAwake);
+            if (mSwitchScreenShareProtections != null) mSwitchScreenShareProtections.setChecked(screenShareDisabled);
+            if (mSwitchTetheringHwAccel != null) mSwitchTetheringHwAccel.setChecked(tetherHwAccel);
+            if (mTvSysOptStatus != null) {
+                String offlineOpt = "false".equalsIgnoreCase(permEnable)
+                    ? "DISABLED (Disable system optimisation = ON)"
+                    : ("true".equalsIgnoreCase(permEnable) ? "ENABLED (Standard protection ON)" : "UNSET (System default)");
+                mTvSysOptStatus.setText("Status: " + offlineOpt);
+                mTvSysOptStatus.setTextColor(Color.parseColor("false".equalsIgnoreCase(permEnable) ? "#FF9100" : "#00E676"));
+            }
             if (mSwitchMasterBloatware != null) mSwitchMasterBloatware.setChecked(TaskConfig.isBloatwareEnabledInMaster(this));
             if (mSwitchBootAutoOptimize != null) mSwitchBootAutoOptimize.setChecked(TaskConfig.isBootAutoOptimizeEnabled(this));
             syncBootAutoOptimizeUi();
@@ -1682,7 +1887,7 @@ public class MainActivity extends Activity {
         mTvShizukuStatus.setTextColor(Color.parseColor("#00E676"));
         mBtnShizukuAuth.setVisibility(View.GONE);
         updateShizukuSpoofBanner();
-        setControlsEnabled(true);
+        setControlsEnabled(!sTaskRunning.get());
 
         ShizukuManager.getService(this, new ShizukuManager.Callback() {
             @Override
@@ -1694,28 +1899,42 @@ public class MainActivity extends Activity {
                     if (nm != null) nm.cancel(3099);
                 }
                 if (pendingRestore || runBootNow) {
-                    new Thread(() -> {
-                        if (pendingRestore) {
-                            try {
-                                String msg = service.exitFullBankingStealth();
-                                logConsole("✔ Auto-Restore: " + msg);
-                            } catch (Exception ignored) {}
+                    sTaskExecutor.execute(() -> {
+                        boolean lockedHere = sTaskRunning.compareAndSet(false, true);
+                        if (lockedHere) {
+                            sActiveTaskName = runBootNow ? "Reboot Auto-Optimize" : "Auto-Restore";
+                            mHandler.post(() -> setControlsEnabled(false));
                         }
-                        if (runBootNow) {
-                            try {
-                                logConsole("🔄 Reboot Auto-Optimize triggered — executing Default Master Optimization...");
-                                String res = service.runSelectedOptimizations(TaskConfig.getDefaultMasterTasksCsv(MainActivity.this));
-                                logConsole(res);
-                            } catch (Exception e) {
-                                logConsole("❌ Reboot Auto-Optimize error: " + e.getMessage());
+                        try {
+                            if (pendingRestore) {
+                                try {
+                                    String msg = service.exitFullBankingStealth();
+                                    logConsole("✔ Auto-Restore: " + msg);
+                                } catch (Exception ignored) {}
+                            }
+                            if (runBootNow) {
+                                try {
+                                    logConsole("🔄 Reboot Auto-Optimize triggered — executing Default Master Optimization...");
+                                    String res = service.runSelectedOptimizations(TaskConfig.getDefaultMasterTasksCsv(MainActivity.this));
+                                    logConsole(res);
+                                } catch (Exception e) {
+                                    logConsole("❌ Reboot Auto-Optimize error: " + e.getMessage());
+                                }
+                            }
+                            mHandler.post(() -> {
+                                refreshHardwareSpecs(service);
+                                refreshSwitches(service);
+                                refreshMetrics(service);
+                            });
+                        } finally {
+                            if (lockedHere) {
+                                sTaskRunning.set(false);
+                                sActiveTaskName = null;
+                                mHandler.post(() -> setControlsEnabled(
+                                    ShizukuManager.isShizukuAvailable() && ShizukuManager.hasShizukuPermission()));
                             }
                         }
-                        mHandler.post(() -> {
-                            refreshHardwareSpecs(service);
-                            refreshSwitches(service);
-                            refreshMetrics(service);
-                        });
-                    }).start();
+                    });
                 } else {
                     mHandler.post(() -> {
                         refreshHardwareSpecs(service);
@@ -1762,12 +1981,17 @@ public class MainActivity extends Activity {
                 boolean usbAdb = service.isUsbDebuggingEnabled();
                 boolean wirelessAdb = service.isWirelessDebuggingEnabled();
                 boolean devOptions = service.isDevOptionsEnabled();
+                String tcpStatus = service.getAdbTcpStatus();
 
                 // Developer Mode Tuning
                 boolean adbTimeout = service.isAdbAuthTimeoutDisabled();
                 boolean verifyAdb = service.isVerifyAdbAppsEnabled();
                 boolean wfdCert = service.isWifiDisplayCertEnabled();
                 boolean stayAwake = service.isStayAwakeWhileCharging();
+                boolean screenShareDisabled = service.isScreenShareProtectionsDisabled();
+                boolean tetherHwAccel = service.isTetheringHwAccelEnabled();
+                String sysOptStatus = service.getSystemOptimizationStatus();
+                String compileHealth = service.getCompileHealthStatus();
 
                 // Battery & Charging
                 boolean limit80 = service.is80PercentLimitEnabled();
@@ -1791,7 +2015,7 @@ public class MainActivity extends Activity {
                 boolean shizukuFrozen = service.isShizukuDeepFrozen();
                 String certReport = service.checkUserCertificates();
                 String riskReport = service.getDetectedRiskApps();
-                String detailedRiskJson = service.getRiskAppsDetailedJson();
+                String detailedRiskJson = service.getAppsCloakStatusJson(CloakConfig.getCustomPackagesCsv(MainActivity.this));
 
                 // Daemons & UI
                 boolean weatherTamer = service.isWeatherTamerEnabled();
@@ -1807,6 +2031,7 @@ public class MainActivity extends Activity {
                     mSwitchUsbDebugging.setChecked(usbAdb);
                     mSwitchWirelessDebugging.setChecked(wirelessAdb);
                     mSwitchDevOptions.setChecked(devOptions);
+                    updateAdbTcpStatusUi(tcpStatus);
 
                     // Developer Mode Tuning Switches
                     if (mSwitchAdbTimeout != null) mSwitchAdbTimeout.setChecked(adbTimeout);
@@ -1814,6 +2039,15 @@ public class MainActivity extends Activity {
                     if (mSwitchWfdCertification != null) mSwitchWfdCertification.setChecked(wfdCert);
                     if (mSwitchStayAwake != null) mSwitchStayAwake.setChecked(stayAwake);
                     updateStayAwakeBadge(stayAwake);
+                    if (mSwitchScreenShareProtections != null) mSwitchScreenShareProtections.setChecked(screenShareDisabled);
+                    if (mSwitchTetheringHwAccel != null) mSwitchTetheringHwAccel.setChecked(tetherHwAccel);
+                    if (mTvSysOptStatus != null) {
+                        mTvSysOptStatus.setText("Status: " + sysOptStatus);
+                        mTvSysOptStatus.setTextColor(Color.parseColor(sysOptStatus.startsWith("DISABLED") ? "#FF9100" : "#00E676"));
+                    }
+                    if (mTvCompileHealth != null) {
+                        mTvCompileHealth.setText(compileHealth);
+                    }
 
                     // Charging
                     mSwitchChargeLimit.setChecked(limit80);
@@ -1930,14 +2164,202 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void updateAdbTcpStatusUi(String raw) {
+        if (mTvAdbTcpStatus == null) return;
+        if (raw == null || raw.isEmpty()) {
+            mTvAdbTcpStatus.setText("ADB TCP :5555 status unavailable (start Shizuku first)");
+            mTvAdbTcpStatus.setTextColor(Color.parseColor("#95959E"));
+            return;
+        }
+        boolean ready = raw.startsWith("READY");
+        mTvAdbTcpStatus.setText(ready
+            ? "✔ Port 5555 ACTIVE (Offline 127.0.0.1:5555 ready without Wi-Fi) • " + raw
+            : "• Port 5555 INACTIVE (Needs 1-time USB 'adb tcpip 5555' after reboot) • " + raw);
+        mTvAdbTcpStatus.setTextColor(Color.parseColor(ready ? "#00E676" : "#FF9100"));
+    }
+
+    private void showTcpBootstrapGuideDialog() {
+        String cmd = "adb tcpip 5555";
+        android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("adb_tcpip", cmd));
+            Toast.makeText(this, "Copied: " + cmd, Toast.LENGTH_SHORT).show();
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Offline ADB over TCP (5555) & Shizuku")
+            .setMessage("How Wi-Fi-free ADB TCP works without root:\n\n"
+                + "1. Non-rooted Android resets TCP ADB port 5555 on every cold reboot.\n"
+                + "2. Run 'adb tcpip 5555' (copied to clipboard) ONCE per boot over USB from a PC (or tap Arm TCP 5555 while Shizuku is running).\n"
+                + "3. Once 127.0.0.1:5555 is open, you can turn Wi-Fi OFF — Shizuku stays reachable locally until the next reboot.\n"
+                + "4. Inside Shizuku → Settings, enable 'Watchdog' / boot startup so offline recovery reconnects cleanly.")
+            .setPositiveButton("Open Shizuku", (d, w) -> openShizukuApp())
+            .setNegativeButton("Close", null)
+            .show();
+    }
+
+    private void showAddCustomCloakAppDialog() {
+        if (!ShizukuManager.isShizukuAvailable() || !ShizukuManager.hasShizukuPermission()) {
+            Toast.makeText(this, "Start Shizuku first to browse installed apps.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        runAsync("Load Installed Apps", service -> {
+            String jsonStr = service.getInstalledUserAppsJson();
+            JSONArray arr = new JSONArray(jsonStr);
+            final java.util.List<String> pkgs = new java.util.ArrayList<>();
+            final java.util.Set<String> existingCustom = CloakConfig.getCustomPackages(this);
+            final android.content.pm.PackageManager pm = getPackageManager();
+            for (int i = 0; i < arr.length(); i++) {
+                String p = arr.getJSONObject(i).optString("pkg", "");
+                if (!p.isEmpty()) pkgs.add(p);
+            }
+            final CharSequence[] labels = new CharSequence[pkgs.size()];
+            final boolean[] checked = new boolean[pkgs.size()];
+            for (int i = 0; i < pkgs.size(); i++) {
+                String p = pkgs.get(i);
+                String appName = p;
+                try {
+                    android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(p, android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS);
+                    CharSequence l = pm.getApplicationLabel(ai);
+                    if (l != null && l.length() > 0) appName = l + " (" + p + ")";
+                } catch (Exception ignored) {}
+                labels[i] = appName;
+                checked[i] = existingCustom.contains(p);
+            }
+            mHandler.post(() -> new AlertDialog.Builder(this)
+                .setTitle("Add/Remove Apps in Cloak List")
+                .setMultiChoiceItems(labels, checked, (dialog, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton("Save List", (d, w) -> {
+                    java.util.List<String> added = new java.util.ArrayList<>();
+                    for (int i = 0; i < pkgs.size(); i++) {
+                        String p = pkgs.get(i);
+                        if (checked[i]) {
+                            added.add(p);
+                        } else if (existingCustom.contains(p)) {
+                            CloakConfig.removeCustomPackage(this, p);
+                        }
+                    }
+                    CloakConfig.addCustomPackages(this, added);
+                    runAsync("Reload Cloak List", s -> {
+                        String updatedJson = s.getAppsCloakStatusJson(CloakConfig.getCustomPackagesCsv(this));
+                        mHandler.post(() -> populateRiskAppsList(updatedJson, s));
+                    });
+                })
+                .setNegativeButton("Cancel", null)
+                .show());
+        });
+    }
+
+    private void showPinHomeShortcutsDialog() {
+        final String[] options = new String[] {
+            "🔒 Pin 'Cloak Selected Apps'",
+            "🔓 Pin 'Uncloak Selected Apps'",
+            "🛡 Pin 'Banking Stealth ON'",
+            "☀ Pin 'Exit Stealth & Uncloak'",
+            "📱 Pin Persistent Individual App Shortcut (Stays While Cloaked)"
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("Pin Home Screen Shortcuts")
+            .setItems(options, (d, which) -> {
+                boolean ok = false;
+                if (which == 0) {
+                    ok = QuickCloakActivity.pinShortcut(this, "pin_cloak_sel", "Cloak Apps", "Cloak Selected Modding Apps",
+                        new Intent(QuickCloakActivity.ACTION_SHORTCUT_CLOAK, null, this, QuickCloakActivity.class));
+                } else if (which == 1) {
+                    ok = QuickCloakActivity.pinShortcut(this, "pin_uncloak_sel", "Uncloak Apps", "Uncloak Selected Modding Apps",
+                        new Intent(QuickCloakActivity.ACTION_SHORTCUT_UNCLOAK, null, this, QuickCloakActivity.class));
+                } else if (which == 2) {
+                    ok = QuickCloakActivity.pinShortcut(this, "pin_stealth_on", "Stealth ON", "Engage Banking Stealth",
+                        new Intent(QuickCloakActivity.ACTION_SHORTCUT_STEALTH_ON, null, this, QuickCloakActivity.class));
+                } else if (which == 3) {
+                    ok = QuickCloakActivity.pinShortcut(this, "pin_stealth_off", "Exit Stealth", "Exit Banking Stealth & Uncloak",
+                        new Intent(QuickCloakActivity.ACTION_SHORTCUT_STEALTH_OFF, null, this, QuickCloakActivity.class));
+                } else {
+                    showPickIndividualAppShortcutDialog();
+                    return;
+                }
+                Toast.makeText(this, ok
+                    ? "Confirm adding shortcut on your Home Screen."
+                    : "Launcher did not support pinning directly — long-press app icon for quick shortcuts.", Toast.LENGTH_LONG).show();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void showPickIndividualAppShortcutDialog() {
+        if (mLatestRiskPackages.isEmpty()) {
+            Toast.makeText(this, "Open or refresh list first (or add a custom app).", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final java.util.List<String> pkgs = new java.util.ArrayList<>(mLatestRiskPackages);
+        final CharSequence[] labels = new CharSequence[pkgs.size()];
+        final android.content.pm.PackageManager pm = getPackageManager();
+        for (int i = 0; i < pkgs.size(); i++) {
+            String p = pkgs.get(i);
+            String label = p;
+            try {
+                android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(p, android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS);
+                CharSequence l = pm.getApplicationLabel(ai);
+                if (l != null && l.length() > 0) label = l.toString();
+            } catch (Exception ignored) {}
+            labels[i] = label + " (" + p + ")";
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("Pin Persistent App Shortcut")
+            .setItems(labels, (d, idx) -> {
+                String p = pkgs.get(idx);
+                String shortLbl = labels[idx].toString().split(" \\(")[0];
+                pinAppShortcutPrompt(p, shortLbl);
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void pinAppShortcutPrompt(final String pkg, final String label) {
+        final String[] modes = new String[] {
+            "Uncloak (if cloaked) & Open " + label,
+            "Toggle Cloak / Uncloak for " + label
+        };
+        new AlertDialog.Builder(this)
+            .setTitle("Home Shortcut Action: " + label)
+            .setItems(modes, (d, which) -> {
+                boolean openAfter = (which == 0);
+                Intent launch = new Intent(QuickCloakActivity.ACTION_SHORTCUT_APP, null, this, QuickCloakActivity.class);
+                launch.putExtra(QuickCloakActivity.EXTRA_PKG, pkg);
+                launch.putExtra(QuickCloakActivity.EXTRA_NAME, label);
+                launch.putExtra(QuickCloakActivity.EXTRA_OPEN_AFTER, openAfter);
+                String scId = "app_" + (openAfter ? "open_" : "tgl_") + pkg;
+                String scShort = (openAfter ? "▶ " : "🔒 ") + label;
+                if (scShort.length() > 14) scShort = scShort.substring(0, 14);
+                boolean ok = QuickCloakActivity.pinShortcut(this, scId, scShort, modes[which], launch);
+                Toast.makeText(this, ok ? "Pinned shortcut stays on Home Screen even while cloaked." : "Launcher declined pin shortcut.", Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void updateCloakSelectionCountUi() {
+        int sel = 0;
+        for (String p : mLatestRiskPackages) {
+            if (CloakConfig.isSelected(this, p)) sel++;
+        }
+        if (mBtnCloakAllRisk != null) {
+            mBtnCloakAllRisk.setText("🔒 Cloak Selected (" + sel + ")");
+        }
+        if (mBtnUncloakAllRisk != null) {
+            mBtnUncloakAllRisk.setText("🔓 Uncloak Selected (" + sel + ")");
+        }
+    }
+
     private void populateRiskAppsList(String jsonStr, IUserService service) {
         if (mContainerRiskApps == null) return;
         mContainerRiskApps.removeAllViews();
+        mLatestRiskPackages.clear();
         try {
             JSONArray arr = new JSONArray(jsonStr);
             if (arr.length() == 0) {
+                updateCloakSelectionCountUi();
                 if (mTvRiskStatus != null) {
-                    mTvRiskStatus.setText("✔ No sideloaded root or installer modding tools found on device.");
+                    mTvRiskStatus.setText("✔ No sideloaded modding tools found. Tap ➕ Add App to pick any installed app.");
                     mTvRiskStatus.setTextColor(Color.parseColor("#00E676"));
                 }
                 if (mTvRiskBadge != null) {
@@ -1957,6 +2379,8 @@ public class MainActivity extends Activity {
                 String pkg = item.optString("pkg", "");
                 String name = item.optString("name", pkg);
                 boolean cloaked = item.optBoolean("cloaked", false);
+                boolean isCustom = item.optBoolean("custom", false);
+                if (!pkg.isEmpty()) mLatestRiskPackages.add(pkg);
                 if (cloaked) cloakedCount++;
 
                 LinearLayout row = new LinearLayout(this);
@@ -1970,16 +2394,24 @@ public class MainActivity extends Activity {
                 rowLp.topMargin = (int) (6 * density);
                 row.setLayoutParams(rowLp);
 
+                android.widget.CheckBox cbSelect = new android.widget.CheckBox(this);
+                cbSelect.setChecked(CloakConfig.isSelected(this, pkg));
+                cbSelect.setOnCheckedChangeListener((buttonView, isChecked) -> {
+                    CloakConfig.setSelected(MainActivity.this, pkg, isChecked, mLatestRiskPackages);
+                    updateCloakSelectionCountUi();
+                });
+                row.addView(cbSelect);
+
                 // Info Column (Number + Name + Package)
                 LinearLayout infoCol = new LinearLayout(this);
                 infoCol.setOrientation(LinearLayout.VERTICAL);
                 LinearLayout.LayoutParams infoLp = new LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-                infoLp.rightMargin = (int) (8 * density);
+                infoLp.rightMargin = (int) (4 * density);
                 infoCol.setLayoutParams(infoLp);
 
                 TextView tvTitle = new TextView(this);
-                tvTitle.setText(number + ". " + name);
+                tvTitle.setText(number + ". " + name + (isCustom ? " [Custom]" : ""));
                 tvTitle.setTextColor(Color.parseColor(cloaked ? "#95959E" : "#F8F8FA"));
                 tvTitle.setTextSize(12);
                 tvTitle.setTypeface(null, android.graphics.Typeface.BOLD);
@@ -1997,6 +2429,29 @@ public class MainActivity extends Activity {
 
                 row.addView(infoCol);
 
+                TextView btnPinRow = new TextView(this);
+                btnPinRow.setText("📌");
+                btnPinRow.setTextSize(13);
+                btnPinRow.setPadding((int) (6 * density), (int) (4 * density), (int) (6 * density), (int) (4 * density));
+                btnPinRow.setOnClickListener(v -> pinAppShortcutPrompt(pkg, name));
+                row.addView(btnPinRow);
+
+                if (isCustom) {
+                    TextView btnDel = new TextView(this);
+                    btnDel.setText("✕");
+                    btnDel.setTextColor(Color.parseColor("#FF5252"));
+                    btnDel.setTextSize(13);
+                    btnDel.setPadding((int) (6 * density), (int) (4 * density), (int) (6 * density), (int) (4 * density));
+                    btnDel.setOnClickListener(v -> {
+                        CloakConfig.removeCustomPackage(MainActivity.this, pkg);
+                        runAsync("Remove Custom Cloak App", s -> {
+                            String refreshed = s.getAppsCloakStatusJson(CloakConfig.getCustomPackagesCsv(MainActivity.this));
+                            mHandler.post(() -> populateRiskAppsList(refreshed, s));
+                        });
+                    });
+                    row.addView(btnDel);
+                }
+
                 // Individual App Toggle Switch
                 Switch sw = new Switch(this);
                 sw.setChecked(cloaked);
@@ -2004,7 +2459,7 @@ public class MainActivity extends Activity {
                     runAsync("Toggle " + pkg, s -> {
                         boolean nowCloaked = s.setAppCloaked(pkg, isChecked);
                         logConsole((nowCloaked ? "✔ Cloaked: " : "• Uncloaked: ") + name);
-                        String refreshedJson = s.getRiskAppsDetailedJson();
+                        String refreshedJson = s.getAppsCloakStatusJson(CloakConfig.getCustomPackagesCsv(MainActivity.this));
                         mHandler.post(() -> populateRiskAppsList(refreshedJson, s));
                     });
                 });
@@ -2012,6 +2467,8 @@ public class MainActivity extends Activity {
                 row.addView(sw);
                 mContainerRiskApps.addView(row);
             }
+
+            updateCloakSelectionCountUi();
 
             if (mTvRiskBadge != null) {
                 if (cloakedCount >= arr.length()) {
@@ -2024,7 +2481,7 @@ public class MainActivity extends Activity {
             }
 
             if (mTvRiskStatus != null) {
-                mTvRiskStatus.setText("Found " + arr.length() + " sideloaded modding app(s) (" + cloakedCount + "/" + arr.length() + " cloaked). Toggle individually or tap Cloak All:");
+                mTvRiskStatus.setText("Listed " + arr.length() + " app(s) (" + cloakedCount + "/" + arr.length() + " cloaked). Check apps & tap Cloak Selected or 📌:");
                 mTvRiskStatus.setTextColor(Color.parseColor("#F8F8FA"));
             }
         } catch (Exception e) {
@@ -2051,6 +2508,11 @@ public class MainActivity extends Activity {
         if (mBtnDirectWirelessAdb != null) mBtnDirectWirelessAdb.setEnabled(true);
         if (mSwitchWfdCertification != null) mSwitchWfdCertification.setEnabled(true);
         if (mSwitchStayAwake != null) mSwitchStayAwake.setEnabled(true);
+        if (mSwitchScreenShareProtections != null) mSwitchScreenShareProtections.setEnabled(enabled);
+        if (mSwitchTetheringHwAccel != null) mSwitchTetheringHwAccel.setEnabled(enabled);
+        if (mBtnOpenSysOptDev != null) mBtnOpenSysOptDev.setEnabled(true);
+        if (mBtnArmAdbTcp != null) mBtnArmAdbTcp.setEnabled(true);
+        if (mBtnTcpBootstrapGuide != null) mBtnTcpBootstrapGuide.setEnabled(true);
 
         // Banking & Modding Apps
         if (mBtnEngageFullStealth != null) mBtnEngageFullStealth.setEnabled(true);
@@ -2060,6 +2522,9 @@ public class MainActivity extends Activity {
         if (mSwitchBankingMode != null) mSwitchBankingMode.setEnabled(true);
         if (mSwitchShizukuCloak != null) mSwitchShizukuCloak.setEnabled(true);
         if (mSwitchShizukuDeepFreeze != null) mSwitchShizukuDeepFreeze.setEnabled(true);
+        if (mBtnSelectAllRisk != null) mBtnSelectAllRisk.setEnabled(true);
+        if (mBtnAddCustomRisk != null) mBtnAddCustomRisk.setEnabled(true);
+        if (mBtnPinCloakShortcuts != null) mBtnPinCloakShortcuts.setEnabled(true);
         if (mBtnCloakAllRisk != null) mBtnCloakAllRisk.setEnabled(true);
         if (mBtnUncloakAllRisk != null) mBtnUncloakAllRisk.setEnabled(true);
 
@@ -2076,6 +2541,8 @@ public class MainActivity extends Activity {
         mBtnCompileCore.setEnabled(enabled);
         mBtnCompileAllApps.setEnabled(enabled);
         mBtnTrimStorage.setEnabled(enabled);
+        if (mBtnStopRunawayCompiles != null) mBtnStopRunawayCompiles.setEnabled(true);
+        if (mBtnRefreshCompileHealth != null) mBtnRefreshCompileHealth.setEnabled(enabled);
 
         // Charging & Power
         mBtnShieldCriticalApps.setEnabled(enabled);
@@ -2128,29 +2595,40 @@ public class MainActivity extends Activity {
     }
 
     private void runAsync(String actionName, ServiceAction action) {
+        if (!sTaskRunning.compareAndSet(false, true)) {
+            String busy = sActiveTaskName != null ? sActiveTaskName : "Another task";
+            Toast.makeText(this, busy + " is still running. Please wait.", Toast.LENGTH_SHORT).show();
+            logConsole("⏳ Skipped '" + actionName + "' — '" + busy + "' is still running.");
+            return;
+        }
+        sActiveTaskName = actionName;
         setControlsEnabled(false);
-        new Thread(() -> {
-            ShizukuManager.getService(this, new ShizukuManager.Callback() {
-                @Override
-                public void onReady(IUserService service) {
+        ShizukuManager.getService(this, new ShizukuManager.Callback() {
+            @Override
+            public void onReady(IUserService service) {
+                sTaskExecutor.execute(() -> {
                     try {
                         action.run(service);
                     } catch (Exception e) {
                         logConsole("❌ Error during " + actionName + ": " + e.getMessage());
                     } finally {
+                        sTaskRunning.set(false);
+                        sActiveTaskName = null;
                         mHandler.post(() -> setControlsEnabled(
                             ShizukuManager.isShizukuAvailable() && ShizukuManager.hasShizukuPermission()));
                     }
-                }
+                });
+            }
 
-                @Override
-                public void onError(String message) {
-                    logConsole("❌ Shizuku Connection Error: " + message);
-                    mHandler.post(() -> setControlsEnabled(
-                        ShizukuManager.isShizukuAvailable() && ShizukuManager.hasShizukuPermission()));
-                }
-            });
-        }).start();
+            @Override
+            public void onError(String message) {
+                logConsole("❌ Shizuku Connection Error: " + message);
+                sTaskRunning.set(false);
+                sActiveTaskName = null;
+                mHandler.post(() -> setControlsEnabled(
+                    ShizukuManager.isShizukuAvailable() && ShizukuManager.hasShizukuPermission()));
+            }
+        });
     }
 
     private void setupCollapsibleSections() {
@@ -2164,7 +2642,7 @@ public class MainActivity extends Activity {
             { R.id.header_stay_awake_advanced, R.id.body_stay_awake_advanced, R.id.arrow_stay_awake_advanced, 1 },
             { R.id.header_banking, R.id.body_banking, R.id.arrow_banking, 0 },
             { R.id.header_deep_freeze_advanced, R.id.body_deep_freeze_advanced, R.id.arrow_deep_freeze_advanced, 1 },
-            { R.id.header_risk_apps_expand, R.id.body_risk_apps, R.id.arrow_risk_apps, 1 },
+            { R.id.header_risk_apps_expand, R.id.body_risk_apps, R.id.arrow_risk_apps, 0 },
             { R.id.header_shields, R.id.body_shields, R.id.arrow_shields, 0 },
             { R.id.header_battery_health, R.id.body_battery_health, R.id.arrow_battery_health, 0 },
             { R.id.header_smart_charging_advanced, R.id.body_smart_charging_advanced, R.id.arrow_smart_charging_advanced, 1 },

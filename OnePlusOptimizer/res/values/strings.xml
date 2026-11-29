@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Android Revamp Hub</string>
+    <string name="sc_cloak_short">Cloak Apps</string>
+    <string name="sc_cloak_long">Cloak Selected Modding Apps</string>
+    <string name="sc_uncloak_short">Uncloak Apps</string>
+    <string name="sc_uncloak_long">Uncloak Selected Modding Apps</string>
+    <string name="sc_stealth_off_short">Exit Stealth</string>
+    <string name="sc_stealth_off_long">Exit Banking Stealth &amp; Uncloak</string>
 </resources>

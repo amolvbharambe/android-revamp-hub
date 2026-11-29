@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.PermissionInfo;
 import android.content.pm.ResolveInfo;
 import android.os.IBinder;
+import java.util.ArrayList;
 import java.util.List;
 import rikka.shizuku.Shizuku;
 
@@ -21,7 +22,12 @@ public class ShizukuManager {
         void onError(String message);
     }
 
+    private static final Object LOCK = new Object();
     private static IUserService sUserService = null;
+    private static ServiceConnection sConnection = null;
+    private static boolean sBinding = false;
+    private static Context sLastContext = null;
+    private static final List<Callback> sPendingCallbacks = new ArrayList<>();
 
     private static final Shizuku.UserServiceArgs sArgs = new Shizuku.UserServiceArgs(
             new ComponentName("com.oneplus.optimizer", MyUserService.class.getName()))
@@ -112,47 +118,131 @@ public class ShizukuManager {
     }
 
     public static void clearCachedService() {
-        sUserService = null;
+        synchronized (LOCK) {
+            sUserService = null;
+            sBinding = false;
+        }
+    }
+
+    private static ServiceConnection ensureConnection() {
+        synchronized (LOCK) {
+            if (sConnection == null) {
+                sConnection = new ServiceConnection() {
+                    @Override
+                    public void onServiceConnected(ComponentName name, IBinder service) {
+                        IUserService bound = IUserService.Stub.asInterface(service);
+                        List<Callback> callbacks;
+                        Context ctx;
+                        synchronized (LOCK) {
+                            sUserService = bound;
+                            sBinding = false;
+                            callbacks = new ArrayList<>(sPendingCallbacks);
+                            sPendingCallbacks.clear();
+                            ctx = sLastContext;
+                        }
+                        if (bound == null) {
+                            for (Callback cb : callbacks) {
+                                cb.onError("Shizuku bound null service.");
+                            }
+                            return;
+                        }
+                        if (ctx != null) {
+                            final String hint = resolveShizukuPackage(ctx);
+                            new Thread(() -> {
+                                try { bound.setShizukuPackageHint(hint); } catch (Throwable ignored) {}
+                            }).start();
+                        }
+                        for (Callback cb : callbacks) {
+                            cb.onReady(bound);
+                        }
+                    }
+
+                    @Override
+                    public void onServiceDisconnected(ComponentName name) {
+                        clearCachedService();
+                    }
+
+                    @Override
+                    public void onBindingDied(ComponentName name) {
+                        dispatchPendingError("Shizuku service binding died.");
+                    }
+
+                    @Override
+                    public void onNullBinding(ComponentName name) {
+                        dispatchPendingError("Shizuku service returned null binding.");
+                    }
+                };
+            }
+            return sConnection;
+        }
+    }
+
+    private static void dispatchPendingError(String message) {
+        List<Callback> callbacks;
+        synchronized (LOCK) {
+            sUserService = null;
+            sBinding = false;
+            callbacks = new ArrayList<>(sPendingCallbacks);
+            sPendingCallbacks.clear();
+        }
+        for (Callback cb : callbacks) {
+            cb.onError(message);
+        }
     }
 
     public static void getService(Context context, Callback callback) {
-        if (sUserService != null && sUserService.asBinder().isBinderAlive()) {
-            try {
-                sUserService.setShizukuPackageHint(resolveShizukuPackage(context));
-            } catch (Throwable ignored) {}
-            callback.onReady(sUserService);
+        IUserService ready;
+        synchronized (LOCK) {
+            ready = (sUserService != null && sUserService.asBinder().isBinderAlive()) ? sUserService : null;
+            if (ready == null) {
+                sUserService = null;
+            }
+        }
+        if (ready != null) {
+            callback.onReady(ready);
             return;
         }
 
         if (!isShizukuAvailable()) {
+            clearCachedService();
             callback.onError("Shizuku is not running. Please launch the Shizuku app first.");
             return;
         }
 
         if (!hasShizukuPermission()) {
+            clearCachedService();
             callback.onError("Shizuku permission not granted. Please tap Authorize.");
             return;
         }
 
-        final Context appCtx = context != null ? context.getApplicationContext() : null;
-        try {
-            Shizuku.bindUserService(sArgs, new ServiceConnection() {
-                @Override
-                public void onServiceConnected(ComponentName name, IBinder service) {
-                    sUserService = IUserService.Stub.asInterface(service);
-                    try {
-                        sUserService.setShizukuPackageHint(resolveShizukuPackage(appCtx != null ? appCtx : context));
-                    } catch (Throwable ignored) {}
-                    callback.onReady(sUserService);
+        boolean shouldBind = false;
+        synchronized (LOCK) {
+            if (sUserService != null && sUserService.asBinder().isBinderAlive()) {
+                ready = sUserService;
+            } else {
+                sUserService = null;
+                if (context != null) {
+                    sLastContext = context.getApplicationContext();
                 }
+                sPendingCallbacks.add(callback);
+                if (!sBinding) {
+                    sBinding = true;
+                    shouldBind = true;
+                }
+            }
+        }
 
-                @Override
-                public void onServiceDisconnected(ComponentName name) {
-                    sUserService = null;
-                }
-            });
-        } catch (Exception e) {
-            callback.onError("Failed to connect Shizuku service: " + e.getMessage());
+        if (ready != null) {
+            callback.onReady(ready);
+            return;
+        }
+
+        if (shouldBind) {
+            try {
+                Shizuku.bindUserService(sArgs, ensureConnection());
+            } catch (Exception e) {
+                dispatchPendingError("Failed to connect Shizuku service: " + e.getMessage());
+            }
         }
     }
 }

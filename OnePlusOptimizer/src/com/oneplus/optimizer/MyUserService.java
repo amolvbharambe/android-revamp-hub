@@ -4,10 +4,20 @@ import android.os.Build;
 import android.os.RemoteException;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONObject;
 
 public class MyUserService extends IUserService.Stub {
+
+    private static final AtomicBoolean sOptBusy = new AtomicBoolean(false);
+    private static final AtomicBoolean sCompileBusy = new AtomicBoolean(false);
+    private static final AtomicBoolean sCompileAbortRequested = new AtomicBoolean(false);
+    private static final double COMPILE_PAUSE_TEMP_C = 40.5;
+    private static final double COMPILE_ABORT_TEMP_C = 42.0;
 
     private volatile String mShizukuPkgHint = null;
 
@@ -54,6 +64,8 @@ public class MyUserService extends IUserService.Stub {
 
     @Override
     public void destroy() throws RemoteException {
+        sCompileBusy.set(false);
+        sOptBusy.set(false);
         System.exit(0);
     }
 
@@ -101,18 +113,25 @@ public class MyUserService extends IUserService.Stub {
         if (taskKeysCsv == null || taskKeysCsv.trim().isEmpty()) {
             return "⚠ No tasks selected to run.";
         }
-        StringBuilder log = new StringBuilder();
-        log.append("=== Executing Selected System Optimizations ===\n");
-        String[] keys = taskKeysCsv.split(",");
-        int step = 0;
-        for (String raw : keys) {
-            String key = raw.trim();
-            if (key.isEmpty()) continue;
-            step++;
-            executeTaskByKey(key, step, log);
+        if (!sOptBusy.compareAndSet(false, true)) {
+            return "⚠ Optimization task is already running — skipped duplicate request.";
         }
-        log.append("=== Completed ").append(step).append(" selected optimization task(s). ===\n");
-        return log.toString();
+        try {
+            StringBuilder log = new StringBuilder();
+            log.append("=== Executing Selected System Optimizations ===\n");
+            String[] keys = taskKeysCsv.split(",");
+            int step = 0;
+            for (String raw : keys) {
+                String key = raw.trim();
+                if (key.isEmpty()) continue;
+                step++;
+                executeTaskByKey(key, step, log);
+            }
+            log.append("=== Completed ").append(step).append(" selected optimization task(s). ===\n");
+            return log.toString();
+        } finally {
+            sOptBusy.set(false);
+        }
     }
 
     private void executeTaskByKey(String key, int step, StringBuilder log) throws RemoteException {
@@ -210,6 +229,15 @@ public class MyUserService extends IUserService.Stub {
                 setVerifyAdbAppsEnabled(false);
                 log.append(step).append(". ✔ Verify Apps Over USB Disabled\n");
                 break;
+            case TaskConfig.TASK_TETHER_HW_ACCEL:
+                setTetheringHwAccelEnabled(true);
+                log.append(step).append(". ✔ Tethering Hardware Acceleration ENABLED (tether_offload_disabled=0)\n");
+                break;
+            case TaskConfig.TASK_CHECK_SYS_OPT:
+                String optStatus = getSystemOptimizationStatus();
+                log.append(step).append(". ℹ System Optimisation (persist.sys.permission.enable): ").append(optStatus)
+                   .append(" — OS-protected; toggle manually in Settings → Developer options if needed.\n");
+                break;
             case TaskConfig.TASK_COMPILE_CORE:
                 compileDailyApps();
                 log.append(step).append(". ✔ Core Essential Apps Native-Compiled (-m speed)\n");
@@ -219,8 +247,8 @@ public class MyUserService extends IUserService.Stub {
                 log.append(step).append(". ✔ All 3rd-Party User Apps Native-Compiled (-m speed)\n");
                 break;
             case TaskConfig.TASK_COMPILE_ALL:
-                compileAllInstalledApps();
-                log.append(step).append(". ✔ ALL Apps & System UI Deep Native-Compiled (-m speed -f)\n");
+                String allRes = compileAllInstalledApps();
+                log.append(step).append(". ").append(allRes.replace("\n", " | ")).append("\n");
                 break;
             default:
                 log.append(step).append(". • Unknown task skipped: ").append(key).append("\n");
@@ -228,10 +256,154 @@ public class MyUserService extends IUserService.Stub {
         }
     }
 
+    private double readBatteryTempCelsius() {
+        String batInfo = runCmd("dumpsys battery 2>/dev/null || true");
+        for (String line : batInfo.split("\n")) {
+            String l = line.trim();
+            if (l.startsWith("temperature:")) {
+                try {
+                    return Integer.parseInt(l.substring(12).trim()) / 10.0;
+                } catch (Exception ignored) {}
+            }
+        }
+        return -1.0;
+    }
+
+    private Set<String> loadSpeedCompiledPackages() {
+        Set<String> speedPkgs = new HashSet<>();
+        String dump = runCmd("dumpsys package dexopt 2>/dev/null || true");
+        if (dump.isEmpty()) return speedPkgs;
+
+        String currentPkg = null;
+        boolean inSecondary = false;
+        boolean seenSpeed = false;
+        boolean seenNonSpeed = false;
+
+        for (String line : dump.split("\n")) {
+            if (line.startsWith("  [") && line.endsWith("]") && line.length() > 4) {
+                if (currentPkg != null && seenSpeed && !seenNonSpeed) {
+                    speedPkgs.add(currentPkg);
+                }
+                currentPkg = line.substring(3, line.length() - 1).trim();
+                inSecondary = false;
+                seenSpeed = false;
+                seenNonSpeed = false;
+            } else if (currentPkg != null) {
+                if (line.contains("known secondary dex files:")) {
+                    inSecondary = true;
+                } else if (!inSecondary && line.contains("[status=")) {
+                    if (line.contains("[status=speed]")) {
+                        seenSpeed = true;
+                    } else {
+                        seenNonSpeed = true;
+                    }
+                }
+            }
+        }
+        if (currentPkg != null && seenSpeed && !seenNonSpeed) {
+            speedPkgs.add(currentPkg);
+        }
+        return speedPkgs;
+    }
+
+    private String[] listThirdPartyPackages() {
+        String raw = runCmd("pm list packages -3 --user 0 2>/dev/null || true");
+        String[] lines = raw.split("\n");
+        String[] pkgs = new String[lines.length];
+        for (int i = 0; i < lines.length; i++) {
+            pkgs[i] = lines[i].replace("package:", "").trim();
+        }
+        return pkgs;
+    }
+
+    private String runCompileBatch(String header, String[] packages, boolean skipAlreadySpeed, boolean appendUiPackages) {
+        if (!runCmd("ps -ef | grep '[c]md package compile' || true").trim().isEmpty()) {
+            return "⚠ Compilation already active on device — skipped duplicate run to prevent overheating.";
+        }
+        if (!sCompileBusy.compareAndSet(false, true)) {
+            return "⚠ Compilation already in progress — skipped duplicate run to prevent overheating.";
+        }
+        sCompileAbortRequested.set(false);
+
+        StringBuilder log = new StringBuilder();
+        log.append(header).append("\n");
+        try {
+            Set<String> speedPkgs = skipAlreadySpeed ? loadSpeedCompiledPackages() : Collections.emptySet();
+            java.util.List<String> targets = new java.util.ArrayList<>();
+            Collections.addAll(targets, packages);
+            if (appendUiPackages) {
+                targets.add("com.android.systemui");
+                targets.add("com.android.launcher");
+            }
+
+            int compiled = 0;
+            int skippedSpeed = 0;
+            boolean thermalStopped = false;
+            boolean abortedByUser = false;
+            double stopTemp = -1.0;
+
+            for (String pkg : targets) {
+                if (sCompileAbortRequested.get()) {
+                    abortedByUser = true;
+                    break;
+                }
+                if (pkg == null || pkg.isEmpty()) continue;
+                if (skipAlreadySpeed && speedPkgs.contains(pkg)) {
+                    skippedSpeed++;
+                    continue;
+                }
+
+                double tempC = readBatteryTempCelsius();
+                if (tempC >= COMPILE_ABORT_TEMP_C) {
+                    thermalStopped = true;
+                    stopTemp = tempC;
+                    break;
+                }
+                if (tempC >= COMPILE_PAUSE_TEMP_C) {
+                    log.append(String.format(Locale.US, "• Battery at %.1f°C — pausing 8s to cool...\n", tempC));
+                    for (int retry = 0; retry < 2 && !sCompileAbortRequested.get(); retry++) {
+                        try { Thread.sleep(8000); } catch (InterruptedException ignored) {}
+                        tempC = readBatteryTempCelsius();
+                        if (tempC > 0 && tempC < COMPILE_PAUSE_TEMP_C) break;
+                    }
+                    if (sCompileAbortRequested.get()) {
+                        abortedByUser = true;
+                        break;
+                    }
+                    if (tempC >= COMPILE_PAUSE_TEMP_C + 0.5) {
+                        thermalStopped = true;
+                        stopTemp = tempC;
+                        break;
+                    }
+                }
+
+                runCmd("cmd package compile -m speed " + pkg);
+                compiled++;
+                if (compiled <= 8 || compiled % 10 == 0) {
+                    log.append("• Compiled (").append(compiled).append("): ").append(pkg).append("\n");
+                }
+                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+            }
+
+            if (abortedByUser) {
+                log.append("🛑 Compilation stopped by user/thermal guard after ").append(compiled)
+                    .append(" app(s) (").append(skippedSpeed).append(" already speed-compiled skipped).\n");
+            } else if (thermalStopped) {
+                log.append(String.format(Locale.US,
+                    "🌡 Thermal Guard stopped compilation at battery %.1f°C after compiling %d app(s) (%d already speed-compiled skipped).\n",
+                    stopTemp, compiled, skippedSpeed));
+            } else {
+                log.append("✔ Compiled ").append(compiled).append(" pending app(s); skipped ")
+                    .append(skippedSpeed).append(" already speed-compiled app(s).\n");
+            }
+            return log.toString();
+        } finally {
+            sCompileBusy.set(false);
+        }
+    }
+
     @Override
     public String compileDailyApps() throws RemoteException {
-        StringBuilder log = new StringBuilder();
-        log.append("=== AOT Native ARM64 Speed Compilation ===\n");
         String[] coreApps = new String[]{
             "com.whatsapp",
             "org.telegram.messenger",
@@ -242,34 +414,12 @@ public class MyUserService extends IUserService.Stub {
             "com.android.systemui",
             "com.microsoft.office.outlook"
         };
-
-        for (String app : coreApps) {
-            log.append("• Compiling ").append(app).append("... ");
-            String res = runCmd("cmd package compile -m speed -f " + app);
-            log.append(res.contains("Success") ? "Success\n" : res + "\n");
-        }
-        log.append("✔ Daily core apps pre-compiled to native machine code.\n");
-        return log.toString();
+        return runCompileBatch("=== AOT Native ARM64 Speed Compilation ===", coreApps, true, false);
     }
 
     @Override
     public String compileNewApps() throws RemoteException {
-        StringBuilder log = new StringBuilder();
-        log.append("=== Auto-Care: Scanning for New Apps ===\n");
-        String raw = runCmd("pm list packages -3 --user 0");
-        String[] lines = raw.split("\n");
-        int count = 0;
-        for (String l : lines) {
-            String pkg = l.replace("package:", "").trim();
-            if (pkg.isEmpty()) continue;
-            runCmd("cmd package compile -m speed " + pkg);
-            count++;
-            if (count <= 5) {
-                log.append("• Compiled: ").append(pkg).append("\n");
-            }
-        }
-        log.append("✔ Verified & compiled ").append(count).append(" apps to native speed.\n");
-        return log.toString();
+        return runCompileBatch("=== Auto-Care: Scanning Uncompiled Apps ===", listThirdPartyPackages(), true, false);
     }
 
     @Override
@@ -317,21 +467,17 @@ public class MyUserService extends IUserService.Stub {
             // Battery
             String batInfo = runCmd("dumpsys battery");
             int level = 100;
-            String tempStr = "28°C";
             String healthStr = "Good";
             for (String line : batInfo.split("\n")) {
                 String l = line.trim();
                 if (l.startsWith("level:")) {
                     try { level = Integer.parseInt(l.substring(6).trim()); } catch (Exception ignored) {}
-                } else if (l.startsWith("temperature:")) {
-                    try {
-                        int t = Integer.parseInt(l.substring(12).trim());
-                        tempStr = String.format(Locale.US, "%.1f°C", t / 10.0);
-                    } catch (Exception ignored) {}
                 } else if (l.startsWith("health:")) {
                     healthStr = l.endsWith("2") ? "Good" : "Normal";
                 }
             }
+            double tempC = readBatteryTempCelsius();
+            String tempStr = tempC >= 0 ? String.format(Locale.US, "%.1f°C", tempC) : "28.0°C";
 
             // Storage (/data)
             String df = runCmd("df -h /data | tail -n 1");
@@ -945,6 +1091,11 @@ public class MyUserService extends IUserService.Stub {
 
     @Override
     public boolean setBankingModeEnabled(boolean enable) throws RemoteException {
+        return setBankingModeWithSelectionEnabled(enable, "__USE_DEFAULT__");
+    }
+
+    @Override
+    public boolean setBankingModeWithSelectionEnabled(boolean enable, String selectedPkgsCsv) throws RemoteException {
         runCmd("pm grant com.oneplus.optimizer android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true");
         runCmd("pm grant com.oneplus.optimizer android.permission.CHANGE_CONFIGURATION 2>/dev/null || true");
         if (enable) {
@@ -968,10 +1119,15 @@ public class MyUserService extends IUserService.Stub {
                 runCmd("settings put global private_dns_mode off");
             }
 
-            // 3. Cloak & Freeze all detected Sideloaded / Modding / VPN Apps
-            java.util.LinkedHashMap<String, String> riskMap = getDetectedRiskMap();
+            // 3. Cloak & Freeze selected (or all detected) Sideloaded / Modding / VPN Apps
+            java.util.Collection<String> targets;
+            if (selectedPkgsCsv == null || "__USE_DEFAULT__".equals(selectedPkgsCsv)) {
+                targets = getDetectedRiskMap().keySet();
+            } else {
+                targets = parseSafePackages(selectedPkgsCsv);
+            }
             StringBuilder cloakedList = new StringBuilder();
-            for (String pkg : riskMap.keySet()) {
+            for (String pkg : targets) {
                 runCmd("pm disable-user --user 0 " + pkg + " 2>/dev/null || true");
                 runCmd("am force-stop " + pkg + " 2>/dev/null || true");
                 cloakedList.append(pkg).append("\n");
@@ -1168,15 +1324,20 @@ public class MyUserService extends IUserService.Stub {
 
     @Override
     public String engageFullBankingStealth(boolean deepFreezeShizuku) throws RemoteException {
+        return engageFullBankingStealthWithSelection(deepFreezeShizuku, "__USE_DEFAULT__");
+    }
+
+    @Override
+    public String engageFullBankingStealthWithSelection(boolean deepFreezeShizuku, String selectedPkgsCsv) throws RemoteException {
         String shizPkg = resolveShizukuPkg();
         boolean origPresent = !runCmd("pm path moe.shizuku.privileged.api 2>/dev/null || true").trim().isEmpty();
-        setBankingModeEnabled(true);
+        setBankingModeWithSelectionEnabled(true, selectedPkgsCsv);
         stopShizukuServerDetached(deepFreezeShizuku);
         StringBuilder sb = new StringBuilder();
         sb.append("=== Engaging Full Banking & UPI Stealth ===\n");
         sb.append("1. ✔ Granted self WRITE_SECURE_SETTINGS for offline recovery\n");
         sb.append("2. ✔ Paused Accessibility & Private DNS + Cleared /data/local/tmp artifacts\n");
-        sb.append("3. ✔ Cloaked all detected Sideloaded/Modding/VPN tools\n");
+        sb.append("3. ✔ Cloaked selected Sideloaded/Modding/VPN tools\n");
         sb.append("4. ✔ Disabled Dev Options, USB ADB & Wireless ADB\n");
         sb.append("5. ✔ Watchdog OFF, ").append(shizPkg).append(" stopped");
         if (deepFreezeShizuku) {
@@ -1374,24 +1535,8 @@ public class MyUserService extends IUserService.Stub {
 
     @Override
     public String compileAllInstalledApps() throws RemoteException {
-        StringBuilder sb = new StringBuilder();
-        sb.append("=== Native ARM64 Speed Compilation (All Apps) ===\n");
-        String raw = runCmd("pm list packages -3 --user 0");
-        String[] lines = raw.split("\n");
-        int count = 0;
-        for (String l : lines) {
-            String pkg = l.replace("package:", "").trim();
-            if (pkg.isEmpty()) continue;
-            runCmd("cmd package compile -m speed -f " + pkg);
-            count++;
-            if (count % 10 == 0) {
-                sb.append("• Compiled ").append(count).append(" apps...\n");
-            }
-        }
-        runCmd("cmd package compile -m speed -f com.android.systemui");
-        runCmd("cmd package compile -m speed -f com.android.launcher");
-        sb.append("✔ Successfully compiled ").append(count).append(" user apps + System UI & Launcher to native ARM64 speed!\n");
-        return sb.toString();
+        return runCompileBatch("=== Thermal-Guarded ARM64 Speed Compilation (All Apps) ===",
+            listThirdPartyPackages(), true, true);
     }
 
     private static final String[] DRAINER_PACKAGES = {
@@ -1477,10 +1622,32 @@ public class MyUserService extends IUserService.Stub {
         return isStayAwakeWhileCharging();
     }
 
+    private Set<String> parseSafePackages(String csv) {
+        Set<String> set = new java.util.LinkedHashSet<>();
+        if (csv == null || csv.trim().isEmpty()) return set;
+        String activeShizuku = resolveShizukuPkg();
+        for (String token : csv.split(",")) {
+            String p = token.trim();
+            if (p.matches("[a-zA-Z0-9_.]+")
+                    && !"com.oneplus.optimizer".equals(p)
+                    && !p.equals(activeShizuku)) {
+                set.add(p);
+            }
+        }
+        return set;
+    }
+
     @Override
     public String getRiskAppsDetailedJson() throws RemoteException {
+        return getAppsCloakStatusJson("");
+    }
+
+    @Override
+    public String getAppsCloakStatusJson(String customPkgsCsv) throws RemoteException {
         String disabledList = runCmd("pm list packages -d --user 0");
+        String all3rdList = runCmd("pm list packages -3 -u --user 0");
         java.util.LinkedHashMap<String, String> detected = getDetectedRiskMap();
+        Set<String> customSet = parseSafePackages(customPkgsCsv);
 
         StringBuilder json = new StringBuilder("[");
         boolean first = true;
@@ -1488,15 +1655,168 @@ public class MyUserService extends IUserService.Stub {
             String pkg = entry.getKey();
             String name = entry.getValue();
             boolean cloaked = disabledList.contains("package:" + pkg);
+            boolean isCustom = customSet.contains(pkg);
             if (!first) json.append(",");
             json.append("{\"pkg\":\"").append(pkg)
                 .append("\",\"name\":\"").append(name.replace("\"", "\\\""))
                 .append("\",\"cloaked\":").append(cloaked)
+                .append(",\"custom\":").append(isCustom)
                 .append("}");
+            first = false;
+        }
+        for (String pkg : customSet) {
+            if (detected.containsKey(pkg)) continue;
+            if (!all3rdList.contains("package:" + pkg)) continue;
+            String name = getRiskAppDisplayName(pkg);
+            boolean cloaked = disabledList.contains("package:" + pkg);
+            if (!first) json.append(",");
+            json.append("{\"pkg\":\"").append(pkg)
+                .append("\",\"name\":\"").append(name.replace("\"", "\\\""))
+                .append("\",\"cloaked\":").append(cloaked)
+                .append(",\"custom\":true}");
             first = false;
         }
         json.append("]");
         return json.toString();
+    }
+
+    @Override
+    public String getInstalledUserAppsJson() throws RemoteException {
+        String all3rd = runCmd("pm list packages -3 -u --user 0");
+        String disabledList = runCmd("pm list packages -d --user 0");
+        String activeShizuku = resolveShizukuPkg();
+        java.util.List<String> pkgs = new java.util.ArrayList<>();
+        for (String line : all3rd.split("\n")) {
+            if (!line.startsWith("package:")) continue;
+            String p = line.substring(8).trim();
+            if (p.isEmpty() || "com.oneplus.optimizer".equals(p) || p.equals(activeShizuku)) continue;
+            pkgs.add(p);
+        }
+        Collections.sort(pkgs);
+        StringBuilder json = new StringBuilder("[");
+        for (int i = 0; i < pkgs.size(); i++) {
+            String pkg = pkgs.get(i);
+            boolean cloaked = disabledList.contains("package:" + pkg);
+            if (i > 0) json.append(",");
+            json.append("{\"pkg\":\"").append(pkg).append("\",\"cloaked\":").append(cloaked).append("}");
+        }
+        json.append("]");
+        return json.toString();
+    }
+
+    @Override
+    public boolean cloakPackageList(String pkgsCsv, boolean cloak) throws RemoteException {
+        for (String pkg : parseSafePackages(pkgsCsv)) {
+            setAppCloaked(pkg, cloak);
+        }
+        return true;
+    }
+
+    @Override
+    public boolean isScreenShareProtectionsDisabled() throws RemoteException {
+        String val = runCmd("settings get global disable_screen_share_protections_for_apps_and_notifications").trim();
+        return "1".equals(val);
+    }
+
+    @Override
+    public boolean setScreenShareProtectionsDisabled(boolean disable) throws RemoteException {
+        runCmd("settings put global disable_screen_share_protections_for_apps_and_notifications " + (disable ? "1" : "0"));
+        return isScreenShareProtectionsDisabled();
+    }
+
+    @Override
+    public boolean isTetheringHwAccelEnabled() throws RemoteException {
+        String val = runCmd("settings get global tether_offload_disabled").trim();
+        return !"1".equals(val);
+    }
+
+    @Override
+    public boolean setTetheringHwAccelEnabled(boolean enable) throws RemoteException {
+        runCmd("settings put global tether_offload_disabled " + (enable ? "0" : "1"));
+        return isTetheringHwAccelEnabled();
+    }
+
+    @Override
+    public String getSystemOptimizationStatus() throws RemoteException {
+        String val = runCmd("getprop persist.sys.permission.enable 2>/dev/null || true").trim();
+        if ("false".equalsIgnoreCase(val)) {
+            return "DISABLED (Disable system optimisation = ON)";
+        }
+        if ("true".equalsIgnoreCase(val)) {
+            return "ENABLED (Standard protection ON)";
+        }
+        return val.isEmpty() ? "UNSET (System default)" : val;
+    }
+
+    @Override
+    public String getAdbTcpStatus() throws RemoteException {
+        String tcpProp = runCmd("getprop service.adb.tcp.port 2>/dev/null || true").trim();
+        String sock5555 = runCmd("ss -tln 2>/dev/null | grep ':5555 ' || netstat -tln 2>/dev/null | grep ':5555 ' || true").trim();
+        String shizPid = runCmd("pidof shizuku_server 2>/dev/null || true").trim();
+        boolean listening = "5555".equals(tcpProp) || !sock5555.isEmpty();
+        return (listening ? "READY" : "INACTIVE")
+            + "|port=" + (tcpProp.isEmpty() ? "-1" : tcpProp)
+            + "|listen=" + (!sock5555.isEmpty())
+            + "|shizuku=" + (shizPid.isEmpty() ? "stopped" : shizPid);
+    }
+
+    @Override
+    public String armOfflineAdbTcp5555() throws RemoteException {
+        StringBuilder sb = new StringBuilder();
+        runCmd("settings put global adb_enabled 1 2>/dev/null || true");
+        runCmd("setprop service.adb.tcp.port 5555 2>/dev/null || true");
+        String tcpProp = runCmd("getprop service.adb.tcp.port 2>/dev/null || true").trim();
+        String sock5555 = runCmd("ss -tln 2>/dev/null | grep ':5555 ' || true").trim();
+        String shizPid = runCmd("pidof shizuku_server 2>/dev/null || true").trim();
+        if (shizPid.isEmpty()) {
+            startShizukuServerDirect();
+            shizPid = runCmd("pidof shizuku_server 2>/dev/null || true").trim();
+        }
+        sb.append("service.adb.tcp.port=").append(tcpProp.isEmpty() ? "unset" : tcpProp).append("\n");
+        sb.append("TCP :5555 socket=").append(sock5555.isEmpty() ? "not listening yet" : "LISTENING (Wi-Fi-free ready!)").append("\n");
+        sb.append("shizuku_server=").append(shizPid.isEmpty() ? "stopped" : "RUNNING (PID " + shizPid + ")").append("\n");
+        if (sock5555.isEmpty()) {
+            sb.append("Note: Non-root Android requires 1-time 'adb tcpip 5555' over USB from PC per boot to switch adbd onto :5555 without Wi-Fi. Once active, 127.0.0.1:5555 persists offline until reboot.");
+        } else {
+            sb.append("✔ Offline ADB over TCP (127.0.0.1:5555) & Shizuku ready even with Wi-Fi OFF until next reboot.");
+        }
+        return sb.toString();
+    }
+
+    @Override
+    public String getCompileHealthStatus() throws RemoteException {
+        String svcCount = runCmd("ps -ef | grep -E 'com\\.oneplus\\.optimizer:service' | grep -v grep | wc -l").trim();
+        String compileCount = runCmd("ps -ef | grep -E '[c]md package compile|[d]ex2oat' | grep -v grep | wc -l").trim();
+        double tempC = readBatteryTempCelsius();
+        return "Services: " + svcCount + " | Active Compiles/dex2oat: " + compileCount
+            + " | Battery: " + (tempC >= 0 ? String.format(Locale.US, "%.1f°C", tempC) : "--");
+    }
+
+    @Override
+    public String stopRunawayCompilesAndServices() throws RemoteException {
+        sCompileAbortRequested.set(true);
+        int myPid = android.os.Process.myPid();
+        String compilePids = runCmd("ps -ef | awk '/cmd package compile/{print $2}'").trim();
+        int killedCompiles = 0;
+        for (String tok : compilePids.split("\\s+")) {
+            if (tok.matches("\\d+")) {
+                runCmd("kill -9 " + tok + " 2>/dev/null || true");
+                killedCompiles++;
+            }
+        }
+        String svcPids = runCmd("ps -ef | awk '/com\\.oneplus\\.optimizer:service/{print $2}'").trim();
+        int killedSvcs = 0;
+        for (String tok : svcPids.split("\\s+")) {
+            if (tok.matches("\\d+") && Integer.parseInt(tok) != myPid) {
+                runCmd("kill -9 " + tok + " 2>/dev/null || true");
+                killedSvcs++;
+            }
+        }
+        String remainingDex = runCmd("ps -ef | grep -E '[d]ex2oat' | grep -v grep | wc -l").trim();
+        double tempC = readBatteryTempCelsius();
+        return String.format(Locale.US,
+            "🛑 Stopped %d active compile job(s), cleaned %d orphaned :service process(es). Remaining artd dex2oat=%s (finishes current file & halts). Battery: %.1f°C.",
+            killedCompiles, killedSvcs, remainingDex, tempC >= 0 ? tempC : 0.0);
     }
 
     @Override
